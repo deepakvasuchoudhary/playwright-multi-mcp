@@ -31,6 +31,7 @@ test("analyzeTraceEvents computes Web Vitals, Long Tasks, TBT, CLS, and insights
     { name: "largestContentfulPaint::Candidate", ph: "I", ts: 1_850_000 },
     { name: "RunTask", ph: "X", ts: 1_400_000, dur: 140_000 },
     { name: "EvaluateScript", ph: "X", ts: 1_410_000, dur: 75_000, args: { data: { url: "https://cdn.test/app.js" } } },
+    { name: "FunctionCall", ph: "X", ts: 1_420_000, dur: 20_000, args: { data: { functionName: "renderApp" } } },
     { name: "Layout", ph: "X", ts: 1_500_000, dur: 25_000 },
     { name: "LayoutShift", ph: "I", ts: 1_600_000, args: { data: { score: 0.08, had_recent_input: false } } },
     { name: "LayoutShift", ph: "I", ts: 1_700_000, args: { data: { score: 0.25, had_recent_input: true } } },
@@ -43,9 +44,12 @@ test("analyzeTraceEvents computes Web Vitals, Long Tasks, TBT, CLS, and insights
   assert.equal(analysis.webVitals.tbtMs, 90);
   assert.equal(analysis.webVitals.cls, 0.08);
   assert.equal(analysis.longTasks.length, 1);
+  assert.equal(analysis.longTasks[0]?.culprit, "https://cdn.test/app.js");
   assert.equal(analysis.topScripts[0]?.url, "https://cdn.test/app.js");
+  // FunctionCall (20ms) nested inside EvaluateScript (75ms) must not double-count Scripting
   assert.equal(analysis.mainThreadBreakdownMs.Scripting, 75);
   assert.equal(analysis.mainThreadBreakdownMs.Layout, 25);
+  assert.equal(analysis.mainThreadBreakdownMs.Other, 40);
 
   const summary = formatTraceSummary(analysis);
   assert.match(summary, /FCP: 350 ms/);
@@ -80,7 +84,8 @@ before(async () => {
           <body>
             <h1>Performance Benchmark</h1>
             <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" />
-            <button id="cta" class="hero-btn" style="border-radius: 6px;">Run Action</button>
+            <button id="cta" class="hero-btn" style="border-radius: 6px;" onclick="alert('confirmed'); document.getElementById('dialog-out').textContent='accepted';">Run Action</button>
+            <p id="dialog-out">pending</p>
           </body>
         </html>`);
       return;
@@ -104,14 +109,14 @@ after(async () => {
 
 test("MCP E2E: page audit, performance score, trace insights, emulate, CSS styles, and network details", async () => {
   const entryPath = path.resolve(process.cwd(), "dist/index.js");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pw-multi-devtools-"));
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [entryPath, "--headless"],
+    args: [entryPath, "--headless", "--allowed-roots", `${process.cwd()},${tmpDir}`],
   });
 
   const client = new Client({ name: "devtools-e2e-client", version: "1.0.0" });
   await client.connect(transport);
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pw-multi-devtools-"));
 
   try {
     const toolsList = await client.listTools();
@@ -151,6 +156,7 @@ test("MCP E2E: page audit, performance score, trace insights, emulate, CSS style
     });
     const netDetailsJson = JSON.parse(getText(netDetailsRes));
     assert.equal(netDetailsJson.responseHeaders?.["x-test-header"], "perf-ok");
+    assert.ok(netDetailsJson.sizes && netDetailsJson.sizes.responseHeadersSize > 0, "Expected resolved network sizes");
 
     // 2. Page audit detects missing img[alt] and unsized image while scoring all 4 categories
     const auditRes = await client.callTool({
@@ -246,6 +252,33 @@ test("MCP E2E: page audit, performance score, trace insights, emulate, CSS style
     assert.match(cssText, /hero-btn/);
     assert.match(cssText, /border-radius/);
     assert.match(cssText, /6px/);
+
+    // 7. Evaluation trailing-semicolon & BigInt safety
+    const evalRes = await client.callTool({
+      name: "browser_evaluate",
+      arguments: { sessionId: "perf-session", function: "() => document.title;" },
+    });
+    assert.match(getText(evalRes), /Perf Test Page/);
+
+    const runCodeRes = await client.callTool({
+      name: "browser_run_code",
+      arguments: { sessionId: "perf-session", code: "async () => ({ count: 42n })" },
+    });
+    assert.match(getText(runCodeRes), /42n/);
+
+    // 8. Dialog triggered by click must be handleable without deadlocking runExclusive
+    const clickPromise = client.callTool({
+      name: "browser_click",
+      arguments: { sessionId: "perf-session", ref: btnRef },
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    const dialogRes = await client.callTool({
+      name: "browser_handle_dialog",
+      arguments: { sessionId: "perf-session", accept: true },
+    });
+    assert.match(getText(dialogRes), /accepted alert dialog/);
+    const clickResult = await clickPromise;
+    assert.match(getText(clickResult), /accepted/);
 
     await client.callTool({ name: "browser_session_close", arguments: { all: true } });
   } finally {

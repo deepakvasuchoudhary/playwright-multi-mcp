@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { validateNavigationUrl } from "../security.js";
 import type { SessionManager } from "../sessionManager.js";
 import { actionResult, errorResult, sessionIdParam, textResult, withSession } from "./common.js";
 
@@ -37,6 +38,9 @@ export function registerTabTools(server: McpServer, manager: SessionManager): vo
             return textResult(`Tabs in session "${session.sessionId}":\n${listText}`);
           }
           case "new": {
+            if (url) {
+              await validateNavigationUrl(url, manager.getSecurityPolicy());
+            }
             await session.newTab(url);
             return actionResult(
               manager,

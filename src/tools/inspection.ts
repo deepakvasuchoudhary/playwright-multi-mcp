@@ -1,9 +1,35 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { writeFileSafe } from "../security.js";
 import type { SessionManager } from "../sessionManager.js";
 import { actionResult, sessionIdParam, textResult, withSession } from "./common.js";
+
+function safeSerializeResult(value: unknown): string {
+  if (value === undefined) {
+    return "undefined";
+  }
+  const seen = new WeakSet<object>();
+  try {
+    return JSON.stringify(
+      value,
+      (_key, val) => {
+        if (typeof val === "bigint") {
+          return `${val.toString()}n`;
+        }
+        if (typeof val === "object" && val !== null) {
+          if (seen.has(val)) {
+            return "[Circular]";
+          }
+          seen.add(val);
+        }
+        return val;
+      },
+      2,
+    );
+  } catch {
+    return String(value);
+  }
+}
 
 export function registerInspectionTools(server: McpServer, manager: SessionManager): void {
   server.tool(
@@ -20,9 +46,7 @@ export function registerInspectionTools(server: McpServer, manager: SessionManag
       withSession(manager, sessionId, async (session) => {
         if (filename) {
           const snap = await session.capturePageSnapshot(manager.getConfig().snapshotMaxChars);
-          const resolved = path.resolve(filename);
-          await fs.mkdir(path.dirname(resolved), { recursive: true });
-          await fs.writeFile(resolved, snap.snapshot, "utf8");
+          const resolved = await writeFileSafe(filename, snap.snapshot, manager.getSecurityPolicy());
           return textResult(`Saved accessibility snapshot for session "${session.sessionId}" (${snap.url}) to ${resolved}`);
         }
         const state = await session.formatStateText({
@@ -56,15 +80,14 @@ export function registerInspectionTools(server: McpServer, manager: SessionManag
           buffer = await page.screenshot({ type, fullPage });
         }
 
+        let savedTo: string | undefined;
         if (filename) {
-          const resolved = path.resolve(filename);
-          await fs.mkdir(path.dirname(resolved), { recursive: true });
-          await fs.writeFile(resolved, buffer);
+          savedTo = await writeFileSafe(filename, buffer, manager.getSecurityPolicy());
         }
 
         const mimeType = type === "jpeg" ? "image/jpeg" : "image/png";
-        const note = filename
-          ? `Captured screenshot for session "${session.sessionId}" and saved to ${path.resolve(filename)}.`
+        const note = savedTo
+          ? `Captured screenshot for session "${session.sessionId}" and saved to ${savedTo}.`
           : `Captured screenshot for session "${session.sessionId}" (${page.url()}).`;
 
         return {
@@ -151,7 +174,7 @@ export function registerInspectionTools(server: McpServer, manager: SessionManag
     },
     async ({ sessionId, requestId }) =>
       withSession(manager, sessionId, async (session) => {
-        const entry = session.getNetworkRequestById(requestId);
+        const entry = await session.getNetworkRequestById(requestId);
         if (!entry) {
           throw new Error(
             `Network request #${requestId} not found in session "${session.sessionId}". Call browser_network_requests to list available IDs.`,
@@ -213,23 +236,40 @@ export function registerInspectionTools(server: McpServer, manager: SessionManag
         const page = await session.ensureActivePage();
         let evalResult: unknown;
 
+        const normalizedSource = fnSource.trim().replace(/;+\s*$/, "");
+
         if (ref) {
           const locator = session.resolveRef(ref, element);
           evalResult = await locator.evaluate((el, code) => {
-            const compiled = (0, eval)(`(${code})`);
-            return typeof compiled === "function" ? compiled(el) : compiled;
-          }, fnSource);
+            try {
+              const compiled = (0, eval)(`(${code})`);
+              return typeof compiled === "function" ? compiled(el) : compiled;
+            } catch {
+              const fn = new Function("el", code) as (el: Element) => unknown;
+              return fn(el);
+            }
+          }, normalizedSource);
         } else {
           evalResult = await page.evaluate((code) => {
-            const compiled = (0, eval)(`(${code})`);
-            return typeof compiled === "function" ? compiled() : compiled;
-          }, fnSource);
+            try {
+              const compiled = (0, eval)(`(${code})`);
+              return typeof compiled === "function" ? compiled() : compiled;
+            } catch {
+              const fn = new Function(code) as () => unknown;
+              return fn();
+            }
+          }, normalizedSource);
         }
 
-        const serialized = evalResult === undefined ? "undefined" : JSON.stringify(evalResult, null, 2);
+        const serialized = safeSerializeResult(evalResult);
         return textResult(`Evaluation result (session "${session.sessionId}"):\n${serialized}`);
       }),
   );
+
+  const allowRunCode = manager.getConfig().allowRunCode ?? manager.getConfig().transport === "stdio";
+  if (!allowRunCode) {
+    return;
+  }
 
   server.tool(
     "browser_run_code",
@@ -258,7 +298,7 @@ export function registerInspectionTools(server: McpServer, manager: SessionManag
           result = await fn({ page, context, sessionId: session.sessionId });
         }
 
-        const serialized = result === undefined ? "undefined" : JSON.stringify(result, null, 2);
+        const serialized = safeSerializeResult(result);
         return textResult(`Executed code in session "${session.sessionId}". Return value:\n${serialized}`);
       }),
   );

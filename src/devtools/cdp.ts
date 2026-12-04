@@ -277,6 +277,25 @@ export async function collectCdpPerformanceMetrics(session: BrowserSession, page
   };
 }
 
+const DEFAULT_COMPUTED_CSS_PROPS = [
+  "display",
+  "position",
+  "width",
+  "height",
+  "margin",
+  "padding",
+  "color",
+  "background-color",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "line-height",
+  "z-index",
+  "overflow",
+  "opacity",
+  "visibility",
+] as const;
+
 export async function inspectElementCssStyles(
   session: BrowserSession,
   page: Page,
@@ -294,7 +313,12 @@ export async function inspectElementCssStyles(
 
   try {
     if (session.browserEngine !== "chromium") {
-      return await inspectCssViaDomFallback(page, handle, session.browserEngine, options.computedProperties);
+      return await inspectCssViaDomFallback(handle, session.browserEngine, options.computedProperties);
+    }
+
+    const ownerFrame = await handle.ownerFrame().catch(() => null);
+    if (ownerFrame && ownerFrame !== page.mainFrame()) {
+      return await inspectCssViaDomFallback(handle, `${session.browserEngine}-iframe`, options.computedProperties);
     }
 
     const cdp = await session.getCdpSession(page);
@@ -302,15 +326,7 @@ export async function inspectElementCssStyles(
     await cdp.send("CSS.enable");
     await cdp.send("DOM.getDocument", { depth: 0 });
 
-    const remote = await handle.evaluateHandle((el) => el);
-    let nodeId = 0;
-    try {
-      // Playwright ElementHandle wraps a remote object in page; resolve its DOM nodeId via Runtime.evaluate/DOM.requestNode
-      // Note: CDP DOM.requestNode requires the CDP Runtime objectId, which we obtain by tagging temporarily or resolving via DOM.
-      nodeId = await resolveCdpNodeId(cdp, handle);
-    } finally {
-      await remote.dispose().catch(() => undefined);
-    }
+    const nodeId = await resolveCdpNodeId(cdp, handle);
 
     const [computedRes, inlineRes, matchedRes] = await Promise.all([
       cdp.send("CSS.getComputedStyleForNode", { nodeId }),
@@ -325,25 +341,7 @@ export async function inspectElementCssStyles(
       allComputed.set(entry.name, entry.value);
     }
 
-    const defaultProps = [
-      "display",
-      "position",
-      "width",
-      "height",
-      "margin",
-      "padding",
-      "color",
-      "background-color",
-      "font-family",
-      "font-size",
-      "font-weight",
-      "line-height",
-      "z-index",
-      "overflow",
-      "opacity",
-      "visibility",
-    ];
-    const requestedProps = new Set([...defaultProps, ...(options.computedProperties ?? [])]);
+    const requestedProps = new Set([...DEFAULT_COMPUTED_CSS_PROPS, ...(options.computedProperties ?? [])]);
     const computed: Record<string, string> = {};
     for (const prop of requestedProps) {
       const val = allComputed.get(prop);
@@ -431,32 +429,13 @@ async function resolveCdpNodeId(cdp: CDPSession, handle: ElementHandle<SVGElemen
 }
 
 async function inspectCssViaDomFallback(
-  _page: Page,
   handle: ElementHandle<SVGElement | HTMLElement>,
   engine: string,
   extraProps?: string[],
 ): Promise<ElementCssStylesResult> {
-  return handle.evaluate((el, extra) => {
+  const propsToInspect = [...new Set([...DEFAULT_COMPUTED_CSS_PROPS, ...(extraProps ?? [])])];
+  return handle.evaluate((el, props) => {
     const style = window.getComputedStyle(el);
-    const props = [
-      "display",
-      "position",
-      "width",
-      "height",
-      "margin",
-      "padding",
-      "color",
-      "background-color",
-      "font-family",
-      "font-size",
-      "font-weight",
-      "line-height",
-      "z-index",
-      "overflow",
-      "opacity",
-      "visibility",
-      ...(extra ?? []),
-    ];
     const computed: Record<string, string> = {};
     for (const p of props) {
       computed[p] = style.getPropertyValue(p);
@@ -472,5 +451,5 @@ async function inspectCssViaDomFallback(
       inline,
       matchedRules: [],
     };
-  }, extraProps);
+  }, propsToInspect);
 }

@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { validateNavigationUrl } from "../security.js";
 import type { SessionManager } from "../sessionManager.js";
 import { actionResult, sessionIdParam, withSession } from "./common.js";
 
@@ -18,6 +19,7 @@ export function registerNavigationTools(server: McpServer, manager: SessionManag
     },
     async ({ sessionId, url, waitUntil }) =>
       withSession(manager, sessionId, async (session) => {
+        await validateNavigationUrl(url, manager.getSecurityPolicy());
         const page = await session.ensureActivePage();
         await page.goto(url, { waitUntil });
         return actionResult(manager, session, `Navigated to ${url}`);

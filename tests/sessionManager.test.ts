@@ -198,10 +198,12 @@ test("supports persistent userDataDir profiles across session restarts", async (
     const second = await manager.createSession({
       sessionId: "persistent-2",
       userDataDir: tmpDir,
+      viewport: null,
       initialUrl: `${baseUrl}/`,
     });
     await second.runExclusive(async () => {
       const page = await second.ensureActivePage();
+      assert.equal(page.viewportSize(), null);
       const val = await page.evaluate(() => localStorage.getItem("token"));
       assert.equal(val, "persisted-xyz");
     });

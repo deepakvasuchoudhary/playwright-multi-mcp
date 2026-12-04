@@ -1,6 +1,6 @@
 {
   "name": "playwright-multi-mcp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Unified multi-browser Playwright MCP server with concurrent session isolation, web performance/accessibility/SEO audits, DevTools tracing, network/device emulation, and CSS/network inspection.",
   "type": "module",
   "main": "dist/index.js",
@@ -9,8 +9,12 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/index.ts",
@@ -47,9 +51,9 @@
   ],
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "playwright": "^1.52.0",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

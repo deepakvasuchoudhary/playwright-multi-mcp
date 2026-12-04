@@ -1,4 +1,5 @@
-import type { Browser, BrowserContext, CDPSession, ConsoleMessage, Dialog, Download, Page, Request } from "playwright";
+import type { Browser, BrowserContext, CDPSession, ConsoleMessage, Dialog, Page, Request } from "playwright";
+import type { EmulationOptions } from "./devtools/cdp.js";
 import type { ChromeTraceEvent, TraceAnalysisResult } from "./devtools/traceAnalyzer.js";
 import { captureSnapshot, resolveRefLocator } from "./snapshot.js";
 import type {
@@ -36,15 +37,18 @@ export class BrowserSession {
   private nextRequestId = 1;
   private readonly requestMap = new WeakMap<Request, NetworkEntry>();
   private readonly requestStartMap = new WeakMap<Request, number>();
+  private readonly pendingSizePromises = new Map<number, Promise<void>>();
   private pendingDialog: PendingDialogInfo | null = null;
-  private downloads: Download[] = [];
   private lastSnapshots = new WeakMap<Page, SnapshotResult>();
   private cdpSessions = new WeakMap<Page, CDPSession>();
+  private emulationState: EmulationOptions = {};
+  private readonly maxTabs: number;
   private activeTrace: {
     page: Page;
     cdp: CDPSession;
     url: string;
     events: ChromeTraceEvent[];
+    droppedEvents: number;
     onData: (payload: { value: Array<Record<string, unknown>> }) => void;
     startedAt: number;
   } | null = null;
@@ -60,6 +64,7 @@ export class BrowserSession {
     headless: boolean;
     browser: Browser | null;
     context: BrowserContext;
+    maxTabs?: number;
     onClose?: (sessionId: string) => void;
   }) {
     this.sessionId = params.sessionId;
@@ -72,6 +77,7 @@ export class BrowserSession {
     this.createdAt = new Date().toISOString();
     this.browser = params.browser;
     this.context = params.context;
+    this.maxTabs = params.maxTabs ?? 20;
     this.onCloseCallback = params.onClose;
 
     for (const existingPage of this.context.pages()) {
@@ -85,6 +91,10 @@ export class BrowserSession {
     this.context.on("close", () => {
       if (!this.closed) {
         this.closed = true;
+        this.cleanupInternalState();
+        if (this.browser) {
+          void this.browser.close().catch(() => undefined);
+        }
         this.onCloseCallback?.(this.sessionId);
       }
     });
@@ -141,26 +151,29 @@ export class BrowserSession {
 
   public async listTabs(): Promise<TabInfo[]> {
     this.pruneClosedPages();
-    const tabs: TabInfo[] = [];
-    for (let i = 0; i < this.pages.length; i++) {
-      const page = this.pages[i];
-      let title = "";
-      try {
-        title = await page.title();
-      } catch {
-        title = "";
-      }
-      tabs.push({
-        index: i,
-        url: page.url(),
-        title,
-        isActive: i === this.activePageIndex,
-      });
-    }
-    return tabs;
+    return Promise.all(
+      this.pages.map(async (page, index) => {
+        let title = "";
+        try {
+          title = await page.title();
+        } catch {
+          title = "";
+        }
+        return {
+          index,
+          url: page.url(),
+          title,
+          isActive: index === this.activePageIndex,
+        };
+      }),
+    );
   }
 
   public async newTab(url?: string): Promise<Page> {
+    this.pruneClosedPages();
+    if (this.pages.length >= this.maxTabs) {
+      throw new Error(`Maximum open tabs (${this.maxTabs}) reached in session "${this.sessionId}".`);
+    }
     const page = await this.context.newPage();
     if (!this.pages.includes(page)) {
       this.attachPage(page, true);
@@ -246,11 +259,16 @@ export class BrowserSession {
     }
     if (clear) {
       this.networkRequests = [];
+      this.pendingSizePromises.clear();
     }
     return filtered;
   }
 
-  public getNetworkRequestById(requestId: number): NetworkEntry | undefined {
+  public async getNetworkRequestById(requestId: number): Promise<NetworkEntry | undefined> {
+    const pending = this.pendingSizePromises.get(requestId);
+    if (pending) {
+      await pending;
+    }
     return this.networkRequests.find((entry) => entry.id === requestId);
   }
 
@@ -276,8 +294,29 @@ export class BrowserSession {
     };
   }
 
-  public getDownloads(): Download[] {
-    return [...this.downloads];
+  public getEmulationState(): EmulationOptions {
+    return { ...this.emulationState };
+  }
+
+  public mergeEmulationState(partial: EmulationOptions): void {
+    const next: EmulationOptions = { ...this.emulationState };
+    for (const [key, val] of Object.entries(partial) as Array<[keyof EmulationOptions, unknown]>) {
+      if (val === undefined) {
+        continue;
+      }
+      if (
+        val === null ||
+        (key === "networkConditions" && val === "none") ||
+        (key === "cpuThrottlingRate" && val === 1) ||
+        (key === "userAgent" && val === "") ||
+        (key === "extraHttpHeaders" && typeof val === "object" && Object.keys(val).length === 0)
+      ) {
+        delete next[key];
+      } else {
+        (next as Record<string, unknown>)[key] = val;
+      }
+    }
+    this.emulationState = next;
   }
 
   public async getCdpSession(page: Page): Promise<CDPSession> {
@@ -308,6 +347,7 @@ export class BrowserSession {
       cdp: CDPSession;
       url: string;
       events: ChromeTraceEvent[];
+      droppedEvents: number;
       onData: (payload: { value: Array<Record<string, unknown>> }) => void;
       startedAt: number;
     } | null,
@@ -391,14 +431,7 @@ export class BrowserSession {
       return;
     }
     this.closed = true;
-    if (this.activeTrace) {
-      try {
-        this.activeTrace.cdp.off("Tracing.dataCollected", this.activeTrace.onData);
-      } catch {
-        // ignore
-      }
-      this.activeTrace = null;
-    }
+    this.cleanupInternalState();
     try {
       await this.context.close();
     } catch {
@@ -412,6 +445,19 @@ export class BrowserSession {
       }
     }
     this.onCloseCallback?.(this.sessionId);
+  }
+
+  private cleanupInternalState(): void {
+    if (this.activeTrace) {
+      try {
+        this.activeTrace.cdp.off("Tracing.dataCollected", this.activeTrace.onData);
+      } catch {
+        // ignore
+      }
+      this.activeTrace = null;
+    }
+    this.pendingDialog = null;
+    this.pendingSizePromises.clear();
   }
 
   private attachPage(page: Page, makeActive: boolean): void {
@@ -456,7 +502,10 @@ export class BrowserSession {
       };
       this.requestMap.set(req, entry);
       this.requestStartMap.set(req, Date.now());
-      this.pushBounded(this.networkRequests, entry, MAX_NETWORK_ENTRIES);
+      const evicted = this.pushBounded(this.networkRequests, entry, MAX_NETWORK_ENTRIES);
+      if (evicted) {
+        this.pendingSizePromises.delete(evicted.id);
+      }
     });
 
     page.on("response", (res) => {
@@ -475,12 +524,16 @@ export class BrowserSession {
         if (startedAt !== undefined) {
           entry.durationMs = Date.now() - startedAt;
         }
-        req
+        const sizePromise = req
           .sizes()
           .then((sizes) => {
             entry.sizes = sizes;
           })
-          .catch(() => undefined);
+          .catch(() => undefined)
+          .finally(() => {
+            this.pendingSizePromises.delete(entry.id);
+          });
+        this.pendingSizePromises.set(entry.id, sizePromise);
       }
     });
 
@@ -498,17 +551,17 @@ export class BrowserSession {
     page.on("dialog", (dialog: Dialog) => {
       this.pendingDialog = {
         dialog,
+        page,
         type: dialog.type(),
         message: dialog.message(),
         defaultValue: dialog.defaultValue(),
       };
     });
 
-    page.on("download", (download: Download) => {
-      this.downloads.push(download);
-    });
-
     page.on("close", () => {
+      if (this.pendingDialog?.page === page) {
+        this.pendingDialog = null;
+      }
       this.pruneClosedPages();
     });
   }
@@ -531,10 +584,11 @@ export class BrowserSession {
     }
   }
 
-  private pushBounded<T>(arr: T[], item: T, limit: number): void {
+  private pushBounded<T>(arr: T[], item: T, limit: number): T | undefined {
     arr.push(item);
     if (arr.length > limit) {
-      arr.shift();
+      return arr.shift();
     }
+    return undefined;
   }
 }

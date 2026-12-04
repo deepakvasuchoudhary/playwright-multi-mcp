@@ -1,5 +1,8 @@
+import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -16,8 +19,11 @@ import {
   formatTraceSummary,
   type ChromeTraceEvent,
 } from "../devtools/traceAnalyzer.js";
+import { resolveSafePath, type SecurityPolicy } from "../security.js";
 import type { SessionManager } from "../sessionManager.js";
 import { sessionIdParam, textResult, withSession } from "./common.js";
+
+const MAX_TRACE_EVENTS = 500_000;
 
 const DEFAULT_TRACE_CATEGORIES = [
   "-*",
@@ -31,8 +37,17 @@ const DEFAULT_TRACE_CATEGORIES = [
   "loading",
 ];
 
+async function* generateTraceJsonChunks(events: ChromeTraceEvent[]): AsyncGenerator<string> {
+  yield '{"traceEvents":[';
+  for (let i = 0; i < events.length; i++) {
+    yield i === 0 ? JSON.stringify(events[i]) : `,${JSON.stringify(events[i])}`;
+  }
+  yield "]}";
+}
+
 async function stopAndAnalyzeTrace(
   session: BrowserSession,
+  securityPolicy: SecurityPolicy,
   filePath?: string,
 ): Promise<string> {
   const active = session.getActiveTrace();
@@ -66,14 +81,14 @@ async function stopAndAnalyzeTrace(
 
   let savedFilePath: string | undefined;
   if (filePath) {
-    const resolved = path.resolve(filePath);
+    const resolved = await resolveSafePath(filePath, securityPolicy);
     await fs.mkdir(path.dirname(resolved), { recursive: true });
-    const serialized = JSON.stringify({ traceEvents: events });
+    const source = Readable.from(generateTraceJsonChunks(events));
+    const destination = createWriteStream(resolved);
     if (resolved.endsWith(".gz")) {
-      const compressed = zlib.gzipSync(Buffer.from(serialized, "utf8"));
-      await fs.writeFile(resolved, compressed);
+      await pipeline(source, zlib.createGzip(), destination);
     } else {
-      await fs.writeFile(resolved, serialized, "utf8");
+      await pipeline(source, destination);
     }
     savedFilePath = resolved;
   }
@@ -81,7 +96,11 @@ async function stopAndAnalyzeTrace(
   const cdpMetrics = await collectCdpPerformanceMetrics(session, page).catch(() => undefined);
   const analysis = analyzeTraceEvents(events, url, cdpMetrics, savedFilePath);
   session.setLastTraceAnalysis(analysis);
-  return formatTraceSummary(analysis);
+  const summary = formatTraceSummary(analysis);
+  if (active.droppedEvents > 0) {
+    return `${summary}\n\nNote: Trace exceeded ${MAX_TRACE_EVENTS} event cap (${active.droppedEvents} trailing events omitted to protect memory).`;
+  }
+  return summary;
 }
 
 export function registerDevtoolsTools(server: McpServer, manager: SessionManager): void {
@@ -140,10 +159,25 @@ export function registerDevtoolsTools(server: McpServer, manager: SessionManager
 
         const cdp = await session.getCdpSession(page);
         const events: ChromeTraceEvent[] = [];
-        const onData = (payload: { value: Array<Record<string, unknown>> }) => {
-          if (Array.isArray(payload?.value)) {
-            events.push(...(payload.value as unknown as ChromeTraceEvent[]));
-          }
+        const traceState = {
+          page,
+          cdp,
+          url: targetUrl,
+          events,
+          droppedEvents: 0,
+          onData: (payload: { value: Array<Record<string, unknown>> }) => {
+            if (!Array.isArray(payload?.value)) {
+              return;
+            }
+            for (const item of payload.value) {
+              if (events.length < MAX_TRACE_EVENTS) {
+                events.push(item as unknown as ChromeTraceEvent);
+              } else {
+                traceState.droppedEvents += 1;
+              }
+            }
+          },
+          startedAt: Date.now(),
         };
 
         const categories = includeScreenshots
@@ -154,15 +188,8 @@ export function registerDevtoolsTools(server: McpServer, manager: SessionManager
           await page.goto("about:blank", { waitUntil: "load" });
         }
 
-        cdp.on("Tracing.dataCollected", onData);
-        session.setActiveTrace({
-          page,
-          cdp,
-          url: targetUrl,
-          events,
-          onData,
-          startedAt: Date.now(),
-        });
+        cdp.on("Tracing.dataCollected", traceState.onData);
+        session.setActiveTrace(traceState);
 
         try {
           await cdp.send("Tracing.start", {
@@ -188,7 +215,7 @@ export function registerDevtoolsTools(server: McpServer, manager: SessionManager
             if (waitAfterLoadMs > 0) {
               await page.waitForTimeout(waitAfterLoadMs);
             }
-            const summary = await stopAndAnalyzeTrace(session, filePath);
+            const summary = await stopAndAnalyzeTrace(session, manager.getSecurityPolicy(), filePath);
             return textResult(summary);
           }
 
@@ -198,7 +225,7 @@ export function registerDevtoolsTools(server: McpServer, manager: SessionManager
         } catch (error) {
           if (session.getActiveTrace()) {
             session.setActiveTrace(null);
-            cdp.off("Tracing.dataCollected", onData);
+            cdp.off("Tracing.dataCollected", traceState.onData);
             await cdp.send("Tracing.end").catch(() => undefined);
           }
           throw error;
@@ -218,7 +245,7 @@ export function registerDevtoolsTools(server: McpServer, manager: SessionManager
     },
     async ({ sessionId, filePath }) =>
       withSession(manager, sessionId, async (session) => {
-        const summary = await stopAndAnalyzeTrace(session, filePath);
+        const summary = await stopAndAnalyzeTrace(session, manager.getSecurityPolicy(), filePath);
         return textResult(summary);
       }),
   );
@@ -349,7 +376,7 @@ export function registerDevtoolsTools(server: McpServer, manager: SessionManager
     }) =>
       withSession(manager, sessionId, async (session) => {
         const page = await session.ensureActivePage();
-        const applied = await applyEmulation(session, page, {
+        const emulationOpts = {
           networkConditions,
           cpuThrottlingRate,
           viewport,
@@ -360,7 +387,9 @@ export function registerDevtoolsTools(server: McpServer, manager: SessionManager
           forcedColors,
           contrast,
           extraHttpHeaders,
-        });
+        };
+        const applied = await applyEmulation(session, page, emulationOpts);
+        session.mergeEmulationState(emulationOpts);
         if (applied.length === 0) {
           return textResult(`No emulation options supplied for session "${session.sessionId}".`);
         }

@@ -1,4 +1,5 @@
-import type { Browser, BrowserContext, ConsoleMessage, Dialog, Download, Page, Request, Response } from "playwright";
+import type { Browser, BrowserContext, ConsoleMessage, Dialog, Page, Request } from "playwright";
+import type { SecurityPolicy } from "./security.js";
 
 export type BrowserEngine = "chromium" | "firefox" | "webkit";
 
@@ -12,6 +13,13 @@ export interface ServerConfig {
   port: number;
   snapshotMaxChars?: number;
   autoSnapshotOnAction: boolean;
+  maxSessions?: number;
+  maxTabsPerSession?: number;
+  allowRunCode?: boolean;
+  authToken?: string;
+  allowUnauthenticatedHttp?: boolean;
+  allowedOrigins?: string[];
+  security?: SecurityPolicy;
 }
 
 export interface CreateSessionOptions {
@@ -65,6 +73,7 @@ export interface NetworkEntry {
 
 export interface PendingDialogInfo {
   dialog: Dialog;
+  page: Page;
   type: string;
   message: string;
   defaultValue: string;
@@ -118,7 +127,6 @@ export interface InternalSessionHandle {
   consoleMessages: ConsoleEntry[];
   networkRequests: NetworkEntry[];
   pendingDialog: PendingDialogInfo | null;
-  lastDownloads: Download[];
   lastSnapshot: SnapshotResult | null;
 }
 

@@ -1,7 +1,6 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { writeFileSafe } from "../security.js";
 import type { SessionManager } from "../sessionManager.js";
 import { errorResult, sessionIdParam, textResult } from "./common.js";
 
@@ -162,9 +161,11 @@ export function registerSessionTools(server: McpServer, manager: SessionManager)
         const state = await session.runExclusive(async () => {
           const storage = await session.getContext().storageState();
           if (savePath) {
-            const resolved = path.resolve(savePath);
-            await fs.mkdir(path.dirname(resolved), { recursive: true });
-            await fs.writeFile(resolved, JSON.stringify(storage, null, 2), "utf8");
+            const resolved = await writeFileSafe(
+              savePath,
+              JSON.stringify(storage, null, 2),
+              manager.getSecurityPolicy(),
+            );
             return { storage, savedTo: resolved };
           }
           return { storage, savedTo: undefined };

@@ -51,6 +51,7 @@ export function registerAuditTools(server: McpServer, manager: SessionManager): 
           device,
           throttling,
           savePath,
+          securityPolicy: manager.getSecurityPolicy(),
         });
         return textResult(
           `Page audit completed for session "${session.sessionId}" (${report.url}):\n${JSON.stringify(report, null, 2)}`,
@@ -90,6 +91,7 @@ export function registerAuditTools(server: McpServer, manager: SessionManager): 
           categories: ["performance"],
           device,
           throttling,
+          securityPolicy: manager.getSecurityPolicy(),
         });
         const payload = {
           sessionId: session.sessionId,

@@ -2,7 +2,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { CDPSession } from "playwright";
 import type { BrowserSession } from "../browserSession.js";
-import { DEVICE_PROFILES, NETWORK_PRESETS, collectCdpPerformanceMetrics, type CdpPerformanceMetrics } from "./cdp.js";
+import { validateNavigationUrl, writeFileSafe, type SecurityPolicy } from "../security.js";
+import {
+  DEVICE_PROFILES,
+  NETWORK_PRESETS,
+  applyEmulation,
+  collectCdpPerformanceMetrics,
+  type CdpPerformanceMetrics,
+} from "./cdp.js";
 
 export type AuditCategory = "performance" | "accessibility" | "best-practices" | "seo";
 export type AuditDevice = "mobile" | "desktop";
@@ -62,6 +69,7 @@ export interface RunPageAuditOptions {
   throttling?: boolean;
   savePath?: string;
   waitAfterLoadMs?: number;
+  securityPolicy?: SecurityPolicy;
 }
 
 const MAX_NODES_PER_AUDIT = 10;
@@ -170,6 +178,9 @@ export async function runPageAudit(
 
   if (options.url) {
     validateAuditUrl(options.url);
+    if (options.securityPolicy) {
+      await validateNavigationUrl(options.url, options.securityPolicy);
+    }
   }
 
   const targetUrl = options.url ?? page.url();
@@ -179,6 +190,7 @@ export async function runPageAudit(
 
   const profile = DEVICE_PROFILES[device];
   const previousViewport = page.viewportSize();
+  const previousEmulation = session.getEmulationState();
   let cdp: CDPSession | null = null;
   let injectedScriptId: string | undefined;
 
@@ -266,7 +278,7 @@ export async function runPageAudit(
       const fcpMs = obs?.fcpMs ?? (fcpPaint ? fcpPaint.startTime : null);
       const lcpMs = obs?.lcpMs ?? null;
       const cls = obs?.cls ?? 0;
-      const tbtMs = obs?.tbtMs ?? 0;
+      const tbtMs = obs?.tbtMs ?? null;
 
       const totalTransferBytes = resources.reduce((sum, r) => sum + (r.transferSize || 0), 0);
       const renderBlockingScripts = [...document.querySelectorAll("head script[src]:not([async]):not([defer]):not([type='module'])")];
@@ -286,27 +298,39 @@ export async function runPageAudit(
       const viewportMeta = document.querySelector('meta[name="viewport"]')?.getAttribute("content") ?? "";
       const viewportDisablesZoom = /user-scalable\s*=\s*no|maximum-scale\s*=\s*1(\.0+)?\b/i.test(viewportMeta);
 
+      const hasAriaLabelledBy = (el: Element): boolean => {
+        const ids = (el.getAttribute("aria-labelledby") ?? "").trim().split(/\s+/).filter(Boolean);
+        return ids.some((id) => Boolean(document.getElementById(id)?.textContent?.trim()));
+      };
+
       const buttonsWithoutName = [...document.querySelectorAll("button, [role='button']")].filter((el) => {
         const text = (el.textContent ?? "").trim();
         const aria = el.getAttribute("aria-label")?.trim() ?? "";
         const title = el.getAttribute("title")?.trim() ?? "";
-        return !text && !aria && !title;
+        const imgAlt = el.querySelector("img[alt]")?.getAttribute("alt")?.trim() ?? "";
+        return !text && !aria && !title && !imgAlt && !hasAriaLabelledBy(el);
       });
 
       const linksWithoutName = [...document.querySelectorAll("a[href]")].filter((el) => {
         const text = (el.textContent ?? "").trim();
         const aria = el.getAttribute("aria-label")?.trim() ?? "";
+        const title = el.getAttribute("title")?.trim() ?? "";
         const imgAlt = el.querySelector("img[alt]")?.getAttribute("alt")?.trim() ?? "";
-        return !text && !aria && !imgAlt;
+        return !text && !aria && !title && !imgAlt && !hasAriaLabelledBy(el);
       });
 
+      const labeledForIds = new Set(
+        [...document.querySelectorAll("label[for]")]
+          .map((lbl) => lbl.getAttribute("for") ?? "")
+          .filter(Boolean),
+      );
       const inputsWithoutLabel = [...document.querySelectorAll("input, select, textarea")].filter((el) => {
         const type = (el.getAttribute("type") ?? "").toLowerCase();
         if (["hidden", "submit", "button", "reset", "image"].includes(type)) return false;
         const id = el.getAttribute("id");
-        const hasForLabel = id ? Boolean(document.querySelector(`label[for="${cssEscape(id)}"]`)) : false;
+        const hasForLabel = id ? labeledForIds.has(id) : false;
         const wrappedInLabel = Boolean(el.closest("label"));
-        const aria = el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby")?.trim();
+        const aria = el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby")?.trim() || el.getAttribute("title")?.trim();
         return !hasForLabel && !wrappedInLabel && !aria;
       });
 
@@ -413,9 +437,10 @@ export async function runPageAudit(
     const lcpThresholds = device === "mobile" ? { p10: 2500, median: 4000 } : { p10: 1200, median: 2400 };
     const tbtThresholds = device === "mobile" ? { p10: 200, median: 600 } : { p10: 150, median: 350 };
 
+    const effectiveTbtMs = mode === "navigation" ? (domData.perf.tbtMs ?? 0) : null;
     const fcpScore = domData.perf.fcpMs !== null ? scoreLogNormal(domData.perf.fcpMs, fcpThresholds.p10, fcpThresholds.median) : null;
     const lcpScore = domData.perf.lcpMs !== null ? scoreLogNormal(domData.perf.lcpMs, lcpThresholds.p10, lcpThresholds.median) : null;
-    const tbtScore = scoreLogNormal(domData.perf.tbtMs, tbtThresholds.p10, tbtThresholds.median);
+    const tbtScore = effectiveTbtMs !== null ? scoreLogNormal(effectiveTbtMs, tbtThresholds.p10, tbtThresholds.median) : null;
     const clsScore = scoreLogNormal(domData.perf.cls, 0.1, 0.25);
     const ttfbScore = domData.perf.ttfbMs !== null ? scoreLogNormal(domData.perf.ttfbMs, 800, 1800) : null;
 
@@ -434,8 +459,8 @@ export async function runPageAudit(
       },
       "total-blocking-time": {
         title: "Total Blocking Time",
-        numericValue: roundVal(domData.perf.tbtMs, 1),
-        displayValue: `${Math.round(domData.perf.tbtMs)} ms`,
+        numericValue: roundVal(effectiveTbtMs, 1),
+        displayValue: effectiveTbtMs !== null ? `${Math.round(effectiveTbtMs)} ms` : "n/a (requires navigation mode)",
         score: tbtScore,
       },
       "cumulative-layout-shift": {
@@ -456,6 +481,12 @@ export async function runPageAudit(
         displayValue: domData.perf.domContentLoadedMs !== null ? `${Math.round(domData.perf.domContentLoadedMs)} ms` : "n/a",
         score: null,
       },
+      "load-event": {
+        title: "Page Load",
+        numericValue: roundVal(domData.perf.loadMs, 1),
+        displayValue: domData.perf.loadMs !== null ? `${Math.round(domData.perf.loadMs)} ms` : "n/a",
+        score: null,
+      },
       "total-byte-weight": {
         title: "Total Network Transfer",
         numericValue: domData.perf.totalTransferBytes,
@@ -465,9 +496,9 @@ export async function runPageAudit(
     };
 
     const weightedParts: Array<{ score: number; weight: number }> = [
-      { score: tbtScore, weight: 0.3 },
       { score: clsScore, weight: 0.25 },
     ];
+    if (tbtScore !== null) weightedParts.push({ score: tbtScore, weight: 0.3 });
     if (lcpScore !== null) weightedParts.push({ score: lcpScore, weight: 0.25 });
     if (fcpScore !== null) weightedParts.push({ score: fcpScore, weight: 0.1 });
     if (ttfbScore !== null) weightedParts.push({ score: ttfbScore, weight: 0.1 });
@@ -766,10 +797,15 @@ export async function runPageAudit(
     };
 
     if (options.savePath) {
-      const resolved = path.resolve(options.savePath);
-      await fs.mkdir(path.dirname(resolved), { recursive: true });
-      await fs.writeFile(resolved, JSON.stringify(report, null, 2), "utf8");
-      report.savedReportPath = resolved;
+      const json = JSON.stringify(report, null, 2);
+      if (options.securityPolicy) {
+        report.savedReportPath = await writeFileSafe(options.savePath, json, options.securityPolicy);
+      } else {
+        const resolved = path.resolve(options.savePath);
+        await fs.mkdir(path.dirname(resolved), { recursive: true });
+        await fs.writeFile(resolved, json, "utf8");
+        report.savedReportPath = resolved;
+      }
     }
 
     return report;
@@ -795,6 +831,9 @@ export async function runPageAudit(
     }
     if (previousViewport) {
       await page.setViewportSize(previousViewport).catch(() => undefined);
+    }
+    if (Object.keys(previousEmulation).length > 0) {
+      await applyEmulation(session, page, previousEmulation).catch(() => undefined);
     }
   }
 }

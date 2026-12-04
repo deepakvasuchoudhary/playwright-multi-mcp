@@ -108,8 +108,20 @@ Connect your MCP client to `http://127.0.0.1:8931/mcp`.
 | `--viewport-size <WxH>` | Default viewport dimensions | `1280x720` |
 | `--port <port>` | Start Streamable HTTP server on port | stdio |
 | `--host <host>` | HTTP bind host | `127.0.0.1` |
+| `--auth-token <token>` | Bearer token for HTTP transport (or `MCP_AUTH_TOKEN`) | unset |
+| `--allowed-origins <list>` | Comma-separated allowed `Origin` headers for HTTP | same host/loopback |
+| `--allowed-roots <dirs>` | Comma-separated allowed directories for file reads/writes | `cwd` + `tmpdir` |
+| `--allow-any-path` | Disable path root confinement | `false` |
+| `--allow-file-urls` | Allow `file://` URL navigation | `false` |
+| `--block-private-networks` | Block RFC1918/loopback targets via DNS & route checks | `false` (stdio), `true` (non-loopback HTTP) |
+| `--allow-run-code` | Enable `browser_run_code` in HTTP mode | `true` (stdio), `false` (HTTP) |
+| `--disable-run-code` | Disable `browser_run_code` in all modes | `false` |
+| `--max-sessions <n>` | Maximum concurrent browser sessions | `10` |
+| `--max-tabs <n>` | Maximum open tabs per session | `20` |
 | `--no-auto-snapshot` | Disable automatic snapshots after actions | `false` |
 | `--snapshot-max-chars <n>` | Truncate snapshots above N characters | unlimited |
+
+Set `LOG_FORMAT=json` and `LOG_LEVEL=debug|info|warn|error` to configure structured logging on `stderr`.
 
 ---
 

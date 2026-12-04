@@ -138,36 +138,116 @@ export function analyzeTraceEvents(
 
   let tbtMs = 0;
 
+  interface CompleteSlice {
+    name: string;
+    ts: number;
+    endTs: number;
+    dur: number;
+    culprit?: string;
+  }
+
+  const slicesByThread = new Map<string, CompleteSlice[]>();
+
   for (const evt of events) {
     if (evt.ph !== "X" || typeof evt.dur !== "number" || typeof evt.ts !== "number") {
       continue;
     }
-    const durMs = evt.dur / 1000;
 
-    if (evt.name === "RunTask" || evt.name === "ThreadControllerImpl::RunTask") {
-      if (durMs > 50) {
-        const blocking = durMs - 50;
-        tbtMs += blocking;
-        longTasks.push({
-          durationMs: round2(durMs, 1),
-          startOffsetMs: round2((evt.ts - originTs) / 1000, 1),
-        });
-      }
-      continue;
+    const threadKey = `${evt.pid ?? 0}:${evt.tid ?? 0}`;
+    let list = slicesByThread.get(threadKey);
+    if (!list) {
+      list = [];
+      slicesByThread.set(threadKey, list);
     }
 
-    const bucket = CATEGORY_MAP[evt.name];
-    if (bucket) {
-      mainThreadBreakdownMs[bucket] = round2(mainThreadBreakdownMs[bucket] + durMs, 2);
-    }
+    const data = evt.args?.data as Record<string, unknown> | undefined;
+    const scriptUrl = typeof data?.url === "string" && data.url ? data.url : undefined;
+    const fnName = typeof data?.functionName === "string" && data.functionName ? data.functionName : undefined;
+    const culprit = scriptUrl ?? fnName;
+
+    list.push({
+      name: evt.name,
+      ts: evt.ts,
+      endTs: evt.ts + evt.dur,
+      dur: evt.dur,
+      culprit,
+    });
 
     if (evt.name === "EvaluateScript" || evt.name === "v8.compile") {
-      const data = evt.args?.data as Record<string, unknown> | undefined;
-      const scriptUrl = typeof data?.url === "string" && data.url ? data.url : "(inline/eval)";
-      const prev = scriptMap.get(scriptUrl) ?? { totalDurationMs: 0, count: 0 };
+      const urlLabel = scriptUrl ?? "(inline/eval)";
+      const durMs = evt.dur / 1000;
+      const prev = scriptMap.get(urlLabel) ?? { totalDurationMs: 0, count: 0 };
       prev.totalDurationMs += durMs;
       prev.count += 1;
-      scriptMap.set(scriptUrl, prev);
+      scriptMap.set(urlLabel, prev);
+    }
+  }
+
+  // Compute exclusive self-time per thread stack so nested child slices are never double-counted,
+  // and attribute each Long Task (> 50 ms) to its heaviest nested culprit.
+  for (const threadSlices of slicesByThread.values()) {
+    threadSlices.sort((a, b) => a.ts - b.ts || b.dur - a.dur);
+
+    interface StackFrame {
+      slice: CompleteSlice;
+      childDurUs: number;
+      topChildLabel?: string;
+      topChildDurUs: number;
+    }
+
+    const stack: StackFrame[] = [];
+
+    const popFrame = (frame: StackFrame) => {
+      const selfUs = Math.max(0, frame.slice.dur - frame.childDurUs);
+      const selfMs = selfUs / 1000;
+      const isRunTask = frame.slice.name === "RunTask" || frame.slice.name === "ThreadControllerImpl::RunTask";
+
+      if (isRunTask) {
+        const durMs = frame.slice.dur / 1000;
+        if (durMs > 50) {
+          tbtMs += durMs - 50;
+          longTasks.push({
+            durationMs: round2(durMs, 1),
+            startOffsetMs: round2((frame.slice.ts - originTs) / 1000, 1),
+            culprit: frame.topChildLabel,
+          });
+        }
+        if (selfMs > 0) {
+          mainThreadBreakdownMs.Other = round2(mainThreadBreakdownMs.Other + selfMs, 2);
+        }
+      } else {
+        const bucket = CATEGORY_MAP[frame.slice.name];
+        if (bucket && selfMs > 0) {
+          mainThreadBreakdownMs[bucket] = round2(mainThreadBreakdownMs[bucket] + selfMs, 2);
+        }
+      }
+
+      const parent = stack[stack.length - 1];
+      if (parent) {
+        parent.childDurUs += frame.slice.dur;
+        const label = frame.slice.culprit ?? (CATEGORY_MAP[frame.slice.name] ? frame.slice.name : frame.topChildLabel);
+        if (label && frame.slice.dur > parent.topChildDurUs) {
+          parent.topChildDurUs = frame.slice.dur;
+          parent.topChildLabel = label;
+        }
+      }
+    };
+
+    for (const slice of threadSlices) {
+      while (stack.length > 0 && stack[stack.length - 1].slice.endTs <= slice.ts) {
+        const finished = stack.pop()!;
+        popFrame(finished);
+      }
+      stack.push({
+        slice,
+        childDurUs: 0,
+        topChildLabel: slice.culprit,
+        topChildDurUs: 0,
+      });
+    }
+
+    while (stack.length > 0) {
+      popFrame(stack.pop()!);
     }
   }
 

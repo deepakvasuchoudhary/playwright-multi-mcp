@@ -1,7 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { resolveSafePath } from "../security.js";
 import type { SessionManager } from "../sessionManager.js";
-import { actionResult, sessionIdParam, withSession } from "./common.js";
+import { actionResult, errorResult, sessionIdParam, withSession } from "./common.js";
 
 export function registerInteractionTools(server: McpServer, manager: SessionManager): void {
   server.tool(
@@ -197,7 +198,8 @@ export function registerInteractionTools(server: McpServer, manager: SessionMana
     async ({ sessionId, ref, element, paths }) =>
       withSession(manager, sessionId, async (session) => {
         const page = await session.ensureActivePage();
-        const files = paths ?? [];
+        const policy = manager.getSecurityPolicy();
+        const files = await Promise.all((paths ?? []).map((p) => resolveSafePath(p, policy)));
 
         if (ref) {
           const locator = session.resolveRef(ref, element);
@@ -231,14 +233,22 @@ export function registerInteractionTools(server: McpServer, manager: SessionMana
       accept: z.boolean().describe("True to accept/OK the dialog, false to dismiss/Cancel."),
       promptText: z.string().optional().describe("Optional text to enter for prompt() dialogs."),
     },
-    async ({ sessionId, accept, promptText }) =>
-      withSession(manager, sessionId, async (session) => {
+    async ({ sessionId, accept, promptText }) => {
+      try {
+        // Handle pending dialog outside runExclusive so we never deadlock behind a
+        // queued click/navigation that triggered alert/confirm/prompt.
+        const session = manager.getExistingSession(sessionId);
         const outcome = await session.handleDialog(accept, promptText);
-        return actionResult(
-          manager,
-          session,
-          `${outcome.action} ${outcome.type} dialog ("${outcome.message}")`,
+        return await session.runExclusive(() =>
+          actionResult(
+            manager,
+            session,
+            `${outcome.action} ${outcome.type} dialog ("${outcome.message}")`,
+          ),
         );
-      }),
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
   );
 }
