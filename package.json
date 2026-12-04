@@ -7,13 +7,29 @@
   "bin": {
     "playwright-multi-mcp": "dist/index.js"
   },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test": "node --test dist-tests/tests/*.test.js",
     "test:build": "tsc -p tsconfig.test.json && node --test dist-tests/tests/*.test.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/deepakvasuchoudhary/playwright-multi-mcp.git"
+  },
+  "homepage": "https://github.com/deepakvasuchoudhary/playwright-multi-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/deepakvasuchoudhary/playwright-multi-mcp/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "mcp",

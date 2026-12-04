@@ -31,13 +31,14 @@ Unlike the single-instance native Playwright MCP server, `playwright-multi-mcp` 
 
 ---
 
-## Installation & Build
+## Installation
 
 ```bash
-npm install
+npm install -g playwright-multi-mcp
 npx playwright install chromium
-npm run build
 ```
+
+Or run directly without global installation using `npx -y playwright-multi-mcp` (ensure Playwright Chromium is installed via `npx playwright install chromium`).
 
 *(Optional: run `npx playwright install firefox webkit` if you plan to launch Firefox or WebKit sessions.)*
 
@@ -51,9 +52,10 @@ npm run build
 {
   "mcpServers": {
     "playwright-multi": {
-      "command": "node",
+      "command": "npx",
       "args": [
-        "/Users/deepakchoudhary/Downloads/playwright-multi-mcp/dist/index.js"
+        "-y",
+        "playwright-multi-mcp"
       ]
     }
   }
@@ -66,9 +68,10 @@ Pass `--headed` in `args` if you want to watch multiple browser windows side-by-
 {
   "mcpServers": {
     "playwright-multi": {
-      "command": "node",
+      "command": "npx",
       "args": [
-        "/Users/deepakchoudhary/Downloads/playwright-multi-mcp/dist/index.js",
+        "-y",
+        "playwright-multi-mcp",
         "--headed"
       ]
     }
@@ -79,7 +82,7 @@ Pass `--headed` in `args` if you want to watch multiple browser windows side-by-
 ### Streamable HTTP Mode
 
 ```bash
-node dist/index.js --port 8931 --host 127.0.0.1
+npx -y playwright-multi-mcp --port 8931 --host 127.0.0.1
 ```
 
 Connect your MCP client to `http://127.0.0.1:8931/mcp`.
