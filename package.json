@@ -1,7 +1,7 @@
 {
   "name": "playwright-multi-mcp",
-  "version": "1.0.0",
-  "description": "Multi-browser Playwright MCP server enabling AI agents to launch, isolate, and concurrently control multiple browser sessions.",
+  "version": "1.1.0",
+  "description": "Unified multi-browser Playwright MCP server with concurrent session isolation, web performance/accessibility/SEO audits, DevTools tracing, network/device emulation, and CSS/network inspection.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -37,7 +37,13 @@
     "playwright",
     "multi-browser",
     "browser-automation",
-    "ai-agent"
+    "ai-agent",
+    "performance-audit",
+    "core-web-vitals",
+    "accessibility-audit",
+    "seo-audit",
+    "devtools",
+    "tracing"
   ],
   "license": "MIT",
   "dependencies": {

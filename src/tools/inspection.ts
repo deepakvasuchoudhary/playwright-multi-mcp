@@ -103,7 +103,7 @@ export function registerInspectionTools(server: McpServer, manager: SessionManag
 
   server.tool(
     "browser_network_requests",
-    "List HTTP network requests observed in the target browser session.",
+    "List HTTP network requests observed in the target browser session, with optional resource type and URL substring filters.",
     {
       sessionId: sessionIdParam,
       includeStatic: z
@@ -111,11 +111,19 @@ export function registerInspectionTools(server: McpServer, manager: SessionManag
         .optional()
         .default(false)
         .describe("Include static assets (images, stylesheets, fonts, media)."),
+      resourceTypes: z
+        .array(z.string())
+        .optional()
+        .describe("Optional filter of Playwright resource types (e.g. ['xhr', 'fetch', 'document'])."),
+      urlContains: z
+        .string()
+        .optional()
+        .describe("Optional case-insensitive URL substring filter."),
       clear: z.boolean().optional().default(false).describe("Clear buffered network requests after reading."),
     },
-    async ({ sessionId, includeStatic, clear }) =>
+    async ({ sessionId, includeStatic, resourceTypes, urlContains, clear }) =>
       withSession(manager, sessionId, async (session) => {
-        const entries = session.getNetworkRequests(includeStatic, clear);
+        const entries = session.getNetworkRequests(includeStatic, clear, { resourceTypes, urlContains });
         if (entries.length === 0) {
           return textResult(`No network requests recorded in session "${session.sessionId}".`);
         }
@@ -126,10 +134,30 @@ export function registerInspectionTools(server: McpServer, manager: SessionManag
               : e.status !== undefined
                 ? `${e.status} ${e.statusText ?? ""}`.trim()
                 : "PENDING";
-            return `[${e.method}] ${e.url} (${e.resourceType}) -> ${status}`;
+            const timing = e.durationMs !== undefined ? ` (${e.durationMs} ms)` : "";
+            return `[#${e.id}] [${e.method}] ${e.url} (${e.resourceType}) -> ${status}${timing}`;
           })
           .join("\n");
         return textResult(`Network requests for session "${session.sessionId}" (${entries.length}):\n${formatted}`);
+      }),
+  );
+
+  server.tool(
+    "browser_network_details",
+    "Inspect full request/response headers, status, timing, and byte sizes for a specific request ID returned by browser_network_requests.",
+    {
+      sessionId: sessionIdParam,
+      requestId: z.number().int().positive().describe("Numeric request ID (e.g. 1) shown by browser_network_requests."),
+    },
+    async ({ sessionId, requestId }) =>
+      withSession(manager, sessionId, async (session) => {
+        const entry = session.getNetworkRequestById(requestId);
+        if (!entry) {
+          throw new Error(
+            `Network request #${requestId} not found in session "${session.sessionId}". Call browser_network_requests to list available IDs.`,
+          );
+        }
+        return textResult(JSON.stringify(entry, null, 2));
       }),
   );
 

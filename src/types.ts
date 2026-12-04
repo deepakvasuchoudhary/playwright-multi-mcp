@@ -44,6 +44,7 @@ export interface ConsoleEntry {
 }
 
 export interface NetworkEntry {
+  id: number;
   timestamp: string;
   method: string;
   url: string;
@@ -51,6 +52,15 @@ export interface NetworkEntry {
   status?: number;
   statusText?: string;
   failedReason?: string;
+  durationMs?: number;
+  requestHeaders?: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  sizes?: {
+    requestBodySize: number;
+    requestHeadersSize: number;
+    responseBodySize: number;
+    responseHeadersSize: number;
+  };
 }
 
 export interface PendingDialogInfo {

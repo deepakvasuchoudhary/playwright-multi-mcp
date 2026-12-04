@@ -1,8 +1,8 @@
 # playwright-multi-mcp
 
-A **multi-browser Model Context Protocol (MCP) server** built on Playwright and inspired by [`microsoft/playwright-mcp`](https://github.com/microsoft/playwright-mcp).
+A **multi-browser automation, web auditing, and DevTools Model Context Protocol (MCP) server** built natively on Playwright and CDP.
 
-Unlike the single-instance native Playwright MCP server, `playwright-multi-mcp` lets AI agents launch, isolate, and **concurrently control multiple independent browser sessions** (separate browser processes/contexts, cookies, `localStorage`, proxies, viewports, browser engines, and optional persistent `userDataDir` profiles) while remaining drop-in compatible with standard `browser_*` workflows.
+`playwright-multi-mcp` lets AI agents launch, isolate, and **concurrently control multiple independent browser sessions** (separate browser processes/contexts, cookies, `localStorage`, proxies, viewports, browser engines, and optional persistent `userDataDir` profiles) while combining full-page interaction, performance & accessibility auditing, trace profiling, device/network emulation, and deep CSS & network inspection in a single unified `browser_*` toolset.
 
 ---
 
@@ -23,8 +23,16 @@ Unlike the single-instance native Playwright MCP server, `playwright-multi-mcp` 
 - **Full Core Toolset**:
   - Navigation: `browser_navigate`, `browser_navigate_back`
   - Interaction: `browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`, `browser_hover`, `browser_drag`, `browser_press_key`, `browser_file_upload`, `browser_handle_dialog`
-  - Inspection: `browser_snapshot`, `browser_take_screenshot`, `browser_console_messages`, `browser_network_requests`, `browser_wait_for`, `browser_evaluate`, `browser_run_code`
+  - Inspection: `browser_snapshot`, `browser_take_screenshot`, `browser_console_messages`, `browser_network_requests`, `browser_network_details`, `browser_wait_for`, `browser_evaluate`, `browser_run_code`, `browser_css_styles`
   - Tabs & Window: `browser_tabs`, `browser_resize`, `browser_close`
+  - **Web Auditing & Core Web Vitals**:
+    - `browser_audit`: Run Performance, Accessibility, Best Practices, and SEO audits (`mobile` / `desktop`, `navigation` / `snapshot`, optional Slow 4G + 4x CPU throttling) with Core Web Vitals, optimization opportunities, and failing DOM node selectors.
+    - `browser_performance_score`: Streamlined performance score (0–1), FCP, LCP, TBT, CLS, TTFB, and actionable optimization diagnostics.
+  - **DevTools Tracing, Emulation & Runtime Profiling**:
+    - `browser_trace_start` / `browser_trace_stop`: Record Chromium DevTools performance traces (`.json` / `.json.gz`), compute Core Web Vitals, Long Tasks, TBT, and main-thread breakdown.
+    - `browser_trace_insight`: Drill into `WebVitals`, `LongTasks`, `MainThreadBreakdown`, `LayoutShifts`, or `CdpMetrics` from the latest trace.
+    - `browser_performance_metrics`: Live JS heap usage, DOM node count, layout/style recalc counts, and paint timings without reloading.
+    - `browser_emulate`: Emulate network throttling (`Offline`, `Slow 3G`, `Fast 3G`, `Slow 4G`, `Fast 4G`), CPU slowdown, device viewport, user-agent, geolocation, media features (`colorScheme`, `reducedMotion`, `forcedColors`, `contrast`), and extra HTTP headers.
 - **Dual Transports**:
   - **Stdio** (default, for Claude Desktop, Cursor, Windsurf, Antigravity, VS Code)
   - **Streamable HTTP** (`--port 8931`, with `/mcp` and `/health` endpoints)

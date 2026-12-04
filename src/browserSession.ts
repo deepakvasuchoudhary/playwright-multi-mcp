@@ -1,4 +1,5 @@
-import type { Browser, BrowserContext, ConsoleMessage, Dialog, Download, Page, Request } from "playwright";
+import type { Browser, BrowserContext, CDPSession, ConsoleMessage, Dialog, Download, Page, Request } from "playwright";
+import type { ChromeTraceEvent, TraceAnalysisResult } from "./devtools/traceAnalyzer.js";
 import { captureSnapshot, resolveRefLocator } from "./snapshot.js";
 import type {
   BrowserEngine,
@@ -32,10 +33,22 @@ export class BrowserSession {
   private activePageIndex = 0;
   private consoleMessages: ConsoleEntry[] = [];
   private networkRequests: NetworkEntry[] = [];
+  private nextRequestId = 1;
   private readonly requestMap = new WeakMap<Request, NetworkEntry>();
+  private readonly requestStartMap = new WeakMap<Request, number>();
   private pendingDialog: PendingDialogInfo | null = null;
   private downloads: Download[] = [];
   private lastSnapshots = new WeakMap<Page, SnapshotResult>();
+  private cdpSessions = new WeakMap<Page, CDPSession>();
+  private activeTrace: {
+    page: Page;
+    cdp: CDPSession;
+    url: string;
+    events: ChromeTraceEvent[];
+    onData: (payload: { value: Array<Record<string, unknown>> }) => void;
+    startedAt: number;
+  } | null = null;
+  private lastTraceAnalysis: TraceAnalysisResult | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
   private readonly onCloseCallback?: (sessionId: string) => void;
@@ -213,15 +226,32 @@ export class BrowserSession {
     return filtered;
   }
 
-  public getNetworkRequests(includeStatic = false, clear = false): NetworkEntry[] {
+  public getNetworkRequests(
+    includeStatic = false,
+    clear = false,
+    options?: { resourceTypes?: string[]; urlContains?: string },
+  ): NetworkEntry[] {
     const staticTypes = new Set(["image", "stylesheet", "font", "media"]);
-    const filtered = includeStatic
+    let filtered = includeStatic
       ? [...this.networkRequests]
       : this.networkRequests.filter((entry) => !staticTypes.has(entry.resourceType));
+
+    if (options?.resourceTypes && options.resourceTypes.length > 0) {
+      const allowed = new Set(options.resourceTypes);
+      filtered = filtered.filter((entry) => allowed.has(entry.resourceType));
+    }
+    if (options?.urlContains) {
+      const needle = options.urlContains.toLowerCase();
+      filtered = filtered.filter((entry) => entry.url.toLowerCase().includes(needle));
+    }
     if (clear) {
       this.networkRequests = [];
     }
     return filtered;
+  }
+
+  public getNetworkRequestById(requestId: number): NetworkEntry | undefined {
+    return this.networkRequests.find((entry) => entry.id === requestId);
   }
 
   public getPendingDialog(): PendingDialogInfo | null {
@@ -248,6 +278,49 @@ export class BrowserSession {
 
   public getDownloads(): Download[] {
     return [...this.downloads];
+  }
+
+  public async getCdpSession(page: Page): Promise<CDPSession> {
+    if (this.browserEngine !== "chromium") {
+      throw new Error(
+        `CDP session is only supported on Chromium (session "${this.sessionId}" uses "${this.browserEngine}").`,
+      );
+    }
+    const existing = this.cdpSessions.get(page);
+    if (existing) {
+      return existing;
+    }
+    const cdp = await this.context.newCDPSession(page);
+    this.cdpSessions.set(page, cdp);
+    page.once("close", () => {
+      this.cdpSessions.delete(page);
+    });
+    return cdp;
+  }
+
+  public getActiveTrace() {
+    return this.activeTrace;
+  }
+
+  public setActiveTrace(
+    trace: {
+      page: Page;
+      cdp: CDPSession;
+      url: string;
+      events: ChromeTraceEvent[];
+      onData: (payload: { value: Array<Record<string, unknown>> }) => void;
+      startedAt: number;
+    } | null,
+  ): void {
+    this.activeTrace = trace;
+  }
+
+  public getLastTraceAnalysis(): TraceAnalysisResult | null {
+    return this.lastTraceAnalysis;
+  }
+
+  public setLastTraceAnalysis(analysis: TraceAnalysisResult): void {
+    this.lastTraceAnalysis = analysis;
   }
 
   public async getSummary(isActive: boolean): Promise<SessionSummary> {
@@ -318,6 +391,14 @@ export class BrowserSession {
       return;
     }
     this.closed = true;
+    if (this.activeTrace) {
+      try {
+        this.activeTrace.cdp.off("Tracing.dataCollected", this.activeTrace.onData);
+      } catch {
+        // ignore
+      }
+      this.activeTrace = null;
+    }
     try {
       await this.context.close();
     } catch {
@@ -366,12 +447,15 @@ export class BrowserSession {
 
     page.on("request", (req: Request) => {
       const entry: NetworkEntry = {
+        id: this.nextRequestId++,
         timestamp: new Date().toISOString(),
         method: req.method(),
         url: req.url(),
         resourceType: req.resourceType(),
+        requestHeaders: req.headers(),
       };
       this.requestMap.set(req, entry);
+      this.requestStartMap.set(req, Date.now());
       this.pushBounded(this.networkRequests, entry, MAX_NETWORK_ENTRIES);
     });
 
@@ -380,13 +464,34 @@ export class BrowserSession {
       if (entry) {
         entry.status = res.status();
         entry.statusText = res.statusText();
+        entry.responseHeaders = res.headers();
+      }
+    });
+
+    page.on("requestfinished", (req: Request) => {
+      const entry = this.requestMap.get(req);
+      const startedAt = this.requestStartMap.get(req);
+      if (entry) {
+        if (startedAt !== undefined) {
+          entry.durationMs = Date.now() - startedAt;
+        }
+        req
+          .sizes()
+          .then((sizes) => {
+            entry.sizes = sizes;
+          })
+          .catch(() => undefined);
       }
     });
 
     page.on("requestfailed", (req: Request) => {
       const entry = this.requestMap.get(req);
+      const startedAt = this.requestStartMap.get(req);
       if (entry) {
         entry.failedReason = req.failure()?.errorText ?? "failed";
+        if (startedAt !== undefined) {
+          entry.durationMs = Date.now() - startedAt;
+        }
       }
     });
 
