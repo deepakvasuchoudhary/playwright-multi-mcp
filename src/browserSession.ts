@@ -1,0 +1,435 @@
+import type { Browser, BrowserContext, ConsoleMessage, Dialog, Download, Page, Request } from "playwright";
+import { captureSnapshot, resolveRefLocator } from "./snapshot.js";
+import type {
+  BrowserEngine,
+  ConsoleEntry,
+  ConsoleLevelFilter,
+  CreateSessionOptions,
+  NetworkEntry,
+  PendingDialogInfo,
+  SessionSummary,
+  SnapshotResult,
+  TabInfo,
+} from "./types.js";
+import { consoleMatchesLevel } from "./types.js";
+
+const MAX_CONSOLE_ENTRIES = 500;
+const MAX_NETWORK_ENTRIES = 500;
+
+export class BrowserSession {
+  public readonly sessionId: string;
+  public readonly label?: string;
+  public readonly browserEngine: BrowserEngine;
+  public readonly channel?: string;
+  public readonly headless: boolean;
+  public readonly isPersistent: boolean;
+  public readonly userDataDir?: string;
+  public readonly createdAt: string;
+
+  private readonly browser: Browser | null;
+  private readonly context: BrowserContext;
+  private readonly pages: Page[] = [];
+  private activePageIndex = 0;
+  private consoleMessages: ConsoleEntry[] = [];
+  private networkRequests: NetworkEntry[] = [];
+  private readonly requestMap = new WeakMap<Request, NetworkEntry>();
+  private pendingDialog: PendingDialogInfo | null = null;
+  private downloads: Download[] = [];
+  private lastSnapshots = new WeakMap<Page, SnapshotResult>();
+  private queue: Promise<unknown> = Promise.resolve();
+  private closed = false;
+  private readonly onCloseCallback?: (sessionId: string) => void;
+
+  constructor(params: {
+    sessionId: string;
+    options: CreateSessionOptions;
+    browserEngine: BrowserEngine;
+    headless: boolean;
+    browser: Browser | null;
+    context: BrowserContext;
+    onClose?: (sessionId: string) => void;
+  }) {
+    this.sessionId = params.sessionId;
+    this.label = params.options.label;
+    this.browserEngine = params.browserEngine;
+    this.channel = params.options.channel;
+    this.headless = params.headless;
+    this.isPersistent = Boolean(params.options.userDataDir);
+    this.userDataDir = params.options.userDataDir;
+    this.createdAt = new Date().toISOString();
+    this.browser = params.browser;
+    this.context = params.context;
+    this.onCloseCallback = params.onClose;
+
+    for (const existingPage of this.context.pages()) {
+      this.attachPage(existingPage, false);
+    }
+
+    this.context.on("page", (newPage) => {
+      this.attachPage(newPage, true);
+    });
+
+    this.context.on("close", () => {
+      if (!this.closed) {
+        this.closed = true;
+        this.onCloseCallback?.(this.sessionId);
+      }
+    });
+  }
+
+  /**
+   * Serializes operations within THIS session while allowing different sessions to run in parallel.
+   */
+  public runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new Error(`Browser session "${this.sessionId}" is already closed.`));
+    }
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  public isClosed(): boolean {
+    return this.closed;
+  }
+
+  public getContext(): BrowserContext {
+    return this.context;
+  }
+
+  public getBrowser(): Browser | null {
+    return this.browser;
+  }
+
+  public async ensureActivePage(): Promise<Page> {
+    this.pruneClosedPages();
+    if (this.pages.length === 0) {
+      const page = await this.context.newPage();
+      if (!this.pages.includes(page)) {
+        this.attachPage(page, true);
+      }
+      this.activePageIndex = Math.max(0, this.pages.indexOf(page));
+      return page;
+    }
+    if (this.activePageIndex >= this.pages.length || this.activePageIndex < 0) {
+      this.activePageIndex = this.pages.length - 1;
+    }
+    return this.pages[this.activePageIndex];
+  }
+
+  public getActivePageOrThrow(): Page {
+    this.pruneClosedPages();
+    const page = this.pages[this.activePageIndex];
+    if (!page) {
+      throw new Error(`No open tabs in session "${this.sessionId}".`);
+    }
+    return page;
+  }
+
+  public async listTabs(): Promise<TabInfo[]> {
+    this.pruneClosedPages();
+    const tabs: TabInfo[] = [];
+    for (let i = 0; i < this.pages.length; i++) {
+      const page = this.pages[i];
+      let title = "";
+      try {
+        title = await page.title();
+      } catch {
+        title = "";
+      }
+      tabs.push({
+        index: i,
+        url: page.url(),
+        title,
+        isActive: i === this.activePageIndex,
+      });
+    }
+    return tabs;
+  }
+
+  public async newTab(url?: string): Promise<Page> {
+    const page = await this.context.newPage();
+    if (!this.pages.includes(page)) {
+      this.attachPage(page, true);
+    }
+    this.activePageIndex = this.pages.indexOf(page);
+    if (url) {
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+    }
+    return page;
+  }
+
+  public async selectTab(index: number): Promise<Page> {
+    this.pruneClosedPages();
+    if (index < 0 || index >= this.pages.length) {
+      throw new Error(
+        `Tab index ${index} out of range for session "${this.sessionId}" (open tabs: 0..${Math.max(0, this.pages.length - 1)}).`,
+      );
+    }
+    this.activePageIndex = index;
+    const page = this.pages[index];
+    await page.bringToFront();
+    return page;
+  }
+
+  public async closeTab(index?: number): Promise<{ closedIndex: number; remainingTabs: number }> {
+    this.pruneClosedPages();
+    if (this.pages.length === 0) {
+      return { closedIndex: -1, remainingTabs: 0 };
+    }
+    const targetIdx = index ?? this.activePageIndex;
+    if (targetIdx < 0 || targetIdx >= this.pages.length) {
+      throw new Error(
+        `Tab index ${targetIdx} out of range for session "${this.sessionId}" (open tabs: 0..${this.pages.length - 1}).`,
+      );
+    }
+    const page = this.pages[targetIdx];
+    await page.close();
+    this.pruneClosedPages();
+    return {
+      closedIndex: targetIdx,
+      remainingTabs: this.pages.length,
+    };
+  }
+
+  public async capturePageSnapshot(maxChars?: number): Promise<SnapshotResult> {
+    const page = await this.ensureActivePage();
+    const result = await captureSnapshot(page, maxChars);
+    this.lastSnapshots.set(page, result);
+    return result;
+  }
+
+  public resolveRef(ref: string, elementDescription?: string) {
+    const page = this.getActivePageOrThrow();
+    const snapshot = this.lastSnapshots.get(page) ?? null;
+    return resolveRefLocator(page, snapshot, ref, elementDescription);
+  }
+
+  public getConsoleMessages(level: ConsoleLevelFilter = "info", clear = false): ConsoleEntry[] {
+    const filtered = this.consoleMessages.filter((entry) => consoleMatchesLevel(entry.type, level));
+    if (clear) {
+      this.consoleMessages = [];
+    }
+    return filtered;
+  }
+
+  public getNetworkRequests(includeStatic = false, clear = false): NetworkEntry[] {
+    const staticTypes = new Set(["image", "stylesheet", "font", "media"]);
+    const filtered = includeStatic
+      ? [...this.networkRequests]
+      : this.networkRequests.filter((entry) => !staticTypes.has(entry.resourceType));
+    if (clear) {
+      this.networkRequests = [];
+    }
+    return filtered;
+  }
+
+  public getPendingDialog(): PendingDialogInfo | null {
+    return this.pendingDialog;
+  }
+
+  public async handleDialog(accept: boolean, promptText?: string): Promise<{ type: string; message: string; action: string }> {
+    if (!this.pendingDialog) {
+      throw new Error(`No pending JavaScript dialog in session "${this.sessionId}".`);
+    }
+    const { dialog, type, message } = this.pendingDialog;
+    this.pendingDialog = null;
+    if (accept) {
+      await dialog.accept(promptText);
+    } else {
+      await dialog.dismiss();
+    }
+    return {
+      type,
+      message,
+      action: accept ? "accepted" : "dismissed",
+    };
+  }
+
+  public getDownloads(): Download[] {
+    return [...this.downloads];
+  }
+
+  public async getSummary(isActive: boolean): Promise<SessionSummary> {
+    this.pruneClosedPages();
+    const activePage = this.pages[this.activePageIndex];
+    let currentUrl = "about:blank";
+    let currentTitle = "";
+    if (activePage) {
+      currentUrl = activePage.url();
+      try {
+        currentTitle = await activePage.title();
+      } catch {
+        currentTitle = "";
+      }
+    }
+    return {
+      sessionId: this.sessionId,
+      label: this.label,
+      browser: this.browserEngine,
+      channel: this.channel,
+      headless: this.headless,
+      isPersistent: this.isPersistent,
+      userDataDir: this.userDataDir,
+      isActive,
+      tabCount: this.pages.length,
+      activeTabIndex: this.activePageIndex,
+      currentUrl,
+      currentTitle,
+      createdAt: this.createdAt,
+    };
+  }
+
+  public async formatStateText(options: { includeSnapshot?: boolean; maxSnapshotChars?: number; prefix?: string } = {}): Promise<string> {
+    const lines: string[] = [];
+    if (options.prefix) {
+      lines.push(options.prefix, "");
+    }
+
+    const tabs = await this.listTabs();
+    const activeTab = tabs.find((t) => t.isActive);
+    lines.push(`Session: ${this.sessionId} (${this.browserEngine}${this.label ? ` — ${this.label}` : ""})`);
+    if (activeTab) {
+      lines.push(`Page URL: ${activeTab.url}`);
+      lines.push(`Page Title: ${activeTab.title || "(untitled)"}`);
+    }
+    if (tabs.length > 1) {
+      lines.push(
+        "Open Tabs:\n" +
+          tabs.map((t) => `  ${t.isActive ? "*" : "-"} [${t.index}] ${t.title || "(untitled)"} (${t.url})`).join("\n"),
+      );
+    }
+    if (this.pendingDialog) {
+      lines.push(
+        `Pending Dialog: [${this.pendingDialog.type}] "${this.pendingDialog.message}" — call browser_handle_dialog to accept or dismiss.`,
+      );
+    }
+
+    if (options.includeSnapshot) {
+      const snap = await this.capturePageSnapshot(options.maxSnapshotChars);
+      lines.push("", "### Page Snapshot", "```yaml", snap.snapshot, "```");
+    }
+
+    return lines.join("\n");
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    try {
+      await this.context.close();
+    } catch {
+      // ignore if already closed
+    }
+    if (this.browser) {
+      try {
+        await this.browser.close();
+      } catch {
+        // ignore if already closed
+      }
+    }
+    this.onCloseCallback?.(this.sessionId);
+  }
+
+  private attachPage(page: Page, makeActive: boolean): void {
+    if (!this.pages.includes(page)) {
+      this.pages.push(page);
+    }
+    if (makeActive) {
+      this.activePageIndex = this.pages.indexOf(page);
+    }
+
+    page.on("console", (msg: ConsoleMessage) => {
+      const loc = msg.location();
+      const entry: ConsoleEntry = {
+        timestamp: new Date().toISOString(),
+        type: msg.type(),
+        text: msg.text(),
+        location: loc?.url ? `${loc.url}:${loc.lineNumber}` : undefined,
+      };
+      this.pushBounded(this.consoleMessages, entry, MAX_CONSOLE_ENTRIES);
+    });
+
+    page.on("pageerror", (err: Error) => {
+      this.pushBounded(
+        this.consoleMessages,
+        {
+          timestamp: new Date().toISOString(),
+          type: "error",
+          text: `Uncaught pageerror: ${err.message}`,
+        },
+        MAX_CONSOLE_ENTRIES,
+      );
+    });
+
+    page.on("request", (req: Request) => {
+      const entry: NetworkEntry = {
+        timestamp: new Date().toISOString(),
+        method: req.method(),
+        url: req.url(),
+        resourceType: req.resourceType(),
+      };
+      this.requestMap.set(req, entry);
+      this.pushBounded(this.networkRequests, entry, MAX_NETWORK_ENTRIES);
+    });
+
+    page.on("response", (res) => {
+      const entry = this.requestMap.get(res.request());
+      if (entry) {
+        entry.status = res.status();
+        entry.statusText = res.statusText();
+      }
+    });
+
+    page.on("requestfailed", (req: Request) => {
+      const entry = this.requestMap.get(req);
+      if (entry) {
+        entry.failedReason = req.failure()?.errorText ?? "failed";
+      }
+    });
+
+    page.on("dialog", (dialog: Dialog) => {
+      this.pendingDialog = {
+        dialog,
+        type: dialog.type(),
+        message: dialog.message(),
+        defaultValue: dialog.defaultValue(),
+      };
+    });
+
+    page.on("download", (download: Download) => {
+      this.downloads.push(download);
+    });
+
+    page.on("close", () => {
+      this.pruneClosedPages();
+    });
+  }
+
+  private pruneClosedPages(): void {
+    const activePage = this.pages[this.activePageIndex];
+    for (let i = this.pages.length - 1; i >= 0; i--) {
+      if (this.pages[i].isClosed()) {
+        this.pages.splice(i, 1);
+      }
+    }
+    if (this.pages.length === 0) {
+      this.activePageIndex = 0;
+      return;
+    }
+    if (activePage && !activePage.isClosed()) {
+      this.activePageIndex = this.pages.indexOf(activePage);
+    } else if (this.activePageIndex >= this.pages.length) {
+      this.activePageIndex = this.pages.length - 1;
+    }
+  }
+
+  private pushBounded<T>(arr: T[], item: T, limit: number): void {
+    arr.push(item);
+    if (arr.length > limit) {
+      arr.shift();
+    }
+  }
+}

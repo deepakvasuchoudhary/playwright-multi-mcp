@@ -1,0 +1,37 @@
+{
+  "name": "playwright-multi-mcp",
+  "version": "1.0.0",
+  "description": "Multi-browser Playwright MCP server enabling AI agents to launch, isolate, and concurrently control multiple browser sessions.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "playwright-multi-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "test": "node --test dist-tests/tests/*.test.js",
+    "test:build": "tsc -p tsconfig.test.json && node --test dist-tests/tests/*.test.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "playwright",
+    "multi-browser",
+    "browser-automation",
+    "ai-agent"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "playwright": "^1.52.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}
